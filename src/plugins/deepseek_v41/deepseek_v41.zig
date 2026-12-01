@@ -7272,6 +7272,67 @@ fn agreed(states: []const *State) bool {
     return true;
 }
 
+/// Fork (local-ai-router): routes layer `li` to the experts `ids` only: every other expert's selection bias (text and
+/// image rows) drops by 1e9, so the router's top-k never picks it. The kept experts' scores and weights are as they
+/// were (the bias takes no part in the weights). Before the bank's gates are handed over and before any forward.
+pub fn keepExperts(m: *Dsv41Model, li: usize, ids: []const u16) !void {
+    const ly = &m.layers[li];
+    const E: usize = dim(ly.gate_w, 0);
+    const mask = try m.gpa.alloc(f32, E);
+    defer m.gpa.free(mask);
+    @memset(mask, -1e9);
+    for (ids) |e| {
+        if (e >= E) return error.Dsv41KeepExperts;
+        mask[e] = 0;
+    }
+    const ma = mlx.mlx_array_new_data(mask.ptr, &[_]c_int{ 1, ci(E) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(ma);
+    ly.gate_bias = try ownSum(m, ly.gate_bias, ma);
+    if (ly.gate_bias_vl) |b| ly.gate_bias_vl = try ownSum(m, b, ma);
+}
+
+fn ownSum(m: *Dsv41Model, x: A, y: A) !A {
+    var o = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_add(&o, x, y, m.s));
+    _ = try m.own(o);
+    try mlx.check(mlx.mlx_array_eval(o));
+    return o;
+}
+
+/// Fork (local-ai-router): whether a batch of `rows` rows runs on `m`: always on resident experts; on a streamed bank
+/// only a `source` bank's decode-lane call (`promptPhase`) under `MLX_SERVE_DSV41_STREAM_BATCH`.
+pub fn streamBatches(m: *const Dsv41Model, rows: usize) bool {
+    const src = m.streamed orelse return true;
+    if (!env.on(.MLX_SERVE_DSV41_STREAM_BATCH) or src.math != .source) return false;
+    return !promptPhase(rows, m.cfg.num_experts_per_tok, src.decode_ids);
+}
+
+/// Fork (local-ai-router): `block`'s streamed FFN half over a batch's rows: `p` is `ffn_pre`'s output (the new stream,
+/// the FFN's pre, post, comb, normed input, routes, weights); returns the layer's new streams.
+fn streamedFfnTail(sc: *Scope, m: *const Dsv41Model, src: streamed.Routed, li: usize, p: *const [7]A) !A {
+    const decode_call = dim(p[5], 0) * dim(p[5], 1) <= src.decode_ids;
+    if (src.math == .source and decode_call and mlx.mlx_array_dtype(p[2]) == .float32 and mlx.mlx_array_dtype(p[3]) == .float32) if (src.source_decode_expand) |fx| {
+        var s: [1]A = undefined;
+        try runRegion(sc, m, li, .ffn_shared, &.{p[4]}, &s);
+        const pc = try sc.concat(&.{ p[2], try sc.reshape(p[3], &.{ ci(dim(p[3], 0)), -1 }) }, 1);
+        const yf = try sc.keep(try fx(src.ctx, @intCast(li), p[4], p[5], p[6], s[0], p[0], pc).get());
+        return abl.ablateExpanded(sc, m, p[0], yf, p[3]);
+    };
+    const sum = switch (src.math) {
+        .source => |g| g,
+        .trunk => return error.Dsv41BatchUnsupported,
+    };
+    const ro = try sc.keep(try sum(src.ctx, @intCast(li), p[4], p[5], p[6]).get());
+    var s: [1]A = undefined;
+    try runRegion(sc, m, li, .ffn_shared, &.{p[4]}, &s);
+    const v = mlx.mlx_vector_array_new_data(&s, 1);
+    defer _ = mlx.mlx_vector_array_free(v);
+    try mlx.check(mlx.mlx_async_eval(v));
+    var y: [1]A = undefined;
+    try runRegion(sc, m, li, .ffn_post_shared, &.{ p[0], p[2], p[3], ro, s[0] }, &y);
+    return abl.ablateExpanded(sc, m, p[0], y[0], p[3]);
+}
+
 /// `extendBatched` of states that ablate alike, under their `ablation`.
 fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, ablation: ?abl.Ablation) !A {
     const ablation_was = m.ablation;
@@ -7279,7 +7340,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     defer m.ablation = ablation_was;
     const c = &m.cfg;
     const N = chunks.len;
-    if (N == 0 or N > region_rows or states.len != N or gens.len != N or m.pair != null or m.streamed != null) return error.Dsv41BatchUnsupported;
+    if (N == 0 or N > region_rows or states.len != N or gens.len != N or m.pair != null) return error.Dsv41BatchUnsupported;
     const offs = try gpa.alloc(usize, N + 1);
     defer gpa.free(offs);
     offs[0] = 0;
@@ -7289,11 +7350,19 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         offs[k + 1] = offs[k] + ch.len;
     }
     const R = offs[N];
+    // Fork (local-ai-router): a streamed bank takes the batch as one decode-lane call (plain rows only).
+    if (m.streamed != null and (verify or !streamBatches(m, R))) return error.Dsv41BatchUnsupported;
     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
     for (states, gens) |st, g| {
         if (st.verify != null) return error.Dsv41BatchUnsupported;
         if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
         try snapshotStateIfDue(st, g);
+    }
+    // As a solo decode step (`extendIds`): the prompt's scratch regions let go, then the bank's decode rows.
+    if (m.streamed) |src| {
+        sx1.releaseAll();
+        sat.releaseAll();
+        try src.phase(false);
     }
     if (verify) for (states, 0..) |st, k| armVerify(st, m.n_layers) catch |e| {
         for (states[0..k]) |s| s.dropVerify();
@@ -7443,7 +7512,13 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     var ao: [1]A = undefined;
     try runRegion(&sc, m, li, .attn_out, &.{try sc.concat(heads, 0)}, &ao);
     var o: [2]A = undefined; // the new stream, the FFN's mix
-    if (m.tp != null) {
+    if (m.streamed) |src| {
+        // Fork (local-ai-router): the bank's routed sum for every state's rows in one decode-lane call (`block`'s arm).
+        var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
+        try runRegion(&sc, m, li, .ffn_pre, &.{ x, try abl.ablate(&sc, m, ao[0]), a[0], a[1], a[2] }, &p);
+        o[1] = p[1];
+        o[0] = try streamedFfnTail(&sc, m, src, li, &p);
+    } else if (m.tp != null) {
         o[0] = try tpFfn(&sc, m, li, x, try tpSum(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
     } else o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
     for (0..N) |k| {

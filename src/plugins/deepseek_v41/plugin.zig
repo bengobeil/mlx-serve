@@ -368,6 +368,33 @@ fn freeTap(m: *Model) void {
     m.mdl.stream_tap = null;
 }
 
+/// Fork (local-ai-router): `MLX_SERVE_DSV41_KEEP_EXPERTS=K` routes every layer to its K most used experts of
+/// `MLX_SERVE_DSV41_KEEP_USAGE`'s expert-usage-v1.json only (the order the bank's resident seed reads), so a bank
+/// holding K rows a layer never reads an expert after its seed: a pruned model with no SSD streaming.
+fn keepFromUsage(m: *Model) !void {
+    const usage = @import("../../sdk/weights/streamed/expert/usage.zig");
+    const k_txt = env.span(.MLX_SERVE_DSV41_KEEP_EXPERTS) orelse return;
+    const keep = std.fmt.parseInt(u32, k_txt, 10) catch return error.Dsv41KeepExperts;
+    const experts: u32 = m.cfg.num_experts;
+    if (keep == 0 or keep >= experts) return;
+    if (keep < m.cfg.num_experts_per_tok) return error.Dsv41KeepExperts;
+    const dir = env.span(.MLX_SERVE_DSV41_KEEP_USAGE) orelse return error.Dsv41KeepUsageMissing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const path = try std.fs.path.join(gpa, &.{ dir, usage.file_name });
+    defer gpa.free(path);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(usage.max_file_bytes)) catch return error.Dsv41KeepUsageMissing;
+    defer gpa.free(text);
+    const layers: u32 = @intCast(m.mdl.n_layers);
+    var p = try usage.parse(gpa, text, "deepseek_v41", layers, experts);
+    defer p.deinit();
+    for (0..layers) |li| {
+        const ids = p.order(@intCast(li), keep);
+        if (ids.len < keep) return error.Dsv41KeepUsageShort;
+        try dsv41.keepExperts(m.mdl, li, ids);
+    }
+    std.log.info("deepseek_v41: routing kept to {d} of {d} experts a layer by {s} ({s})", .{ keep, experts, path, p.source() });
+}
+
 /// The pack's bank, streamed by the outside quant plugin that claims it, at the slot rows the box holds beside the
 /// residents and a request of the model's `ctx_size`, else of the largest `bill.stream_context_rungs` rung that keeps
 /// `bill.stream_min_rows` rows, else of `bill.stream_context`.
@@ -375,6 +402,7 @@ fn openBank(m: *Model, quant: ?*const outside.Format, ctx_size: ?u64, wired_marg
     if (comptime !streamed.built) return error.StreamedWeightsUnsupported;
     const q = quant orelse return error.StreamedBankUnclaimed;
     const mdl = m.mdl;
+    try keepFromUsage(m);
     const gates = try gpa.alloc(quant_abi.BankGate, mdl.n_layers);
     defer gpa.free(gates);
     for (gates, mdl.layers[0..mdl.n_layers]) |*g, *ly| g.* = .{ .w = .{ .ctx = ly.gate_w.ctx }, .bias = .{ .ctx = ly.gate_bias.ctx } };
@@ -521,7 +549,7 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
     for (specs[0..n], 0..) |*spec, k| if (slotAblation(m, f, k, spec)) |refused| return refused;
     var states: [max_batch]*dsv41.State = undefined;
     var gens: [max_batch]u64 = undefined;
-    var alone = m.mdl.pair != null or m.mdl.streamed != null;
+    var alone = m.mdl.pair != null or !dsv41.streamBatches(m.mdl, n);
     for (f.slots.slice(), 0..) |slot, k| {
         if (f.positions.len == n and f.positions.slice()[k] == 0) {
             alone = true;
@@ -557,7 +585,7 @@ fn stateOf(m: *Model, slot: u32) ?struct { st: *dsv41.State, gen: u64 } {
 /// hold until a slot is activated or released.
 pub fn slotStates(mp: *anyopaque, slots: []const u32, states: []*dsv41.State, gens: []u64) bool {
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (m.mdl.pair != null or m.mdl.streamed != null) return false;
+    if (m.mdl.pair != null or m.mdl.streamed != null) return false; // a streamed bank runs no group round (plain batches only)
     for (slots, states, gens) |slot, *st, *g| {
         const live = stateOf(m, slot) orelse return false;
         st.* = live.st;
@@ -733,7 +761,7 @@ const aux_hooks = abi.AuxHooks{
 
 fn auxEnabled(mp: *anyopaque) callconv(.c) bool {
     const m: *Model = @ptrCast(@alignCast(mp));
-    return m.mdl.pair == null and !m.bank_streams;
+    return m.mdl.pair == null and (!m.bank_streams or env.on(.MLX_SERVE_DSV41_STREAM_AUX));
 }
 
 pub fn bankStreams(prompt_rows: u64, decode_rows: u64, experts: u64) bool {

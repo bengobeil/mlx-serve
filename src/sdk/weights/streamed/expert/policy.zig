@@ -121,6 +121,8 @@ pub const LayerPolicy = struct {
     // without a tally.
     rate: []f32,
     pinned: std.DynamicBitSetUnmanaged,
+    /// Hard-pinned seeded floor (`pinSeededPrefix`): survives `refreshPins` across phase transitions and requests.
+    hard_pinned: std.DynamicBitSetUnmanaged,
     /// This request's decode routes, and per expert the routes that requested it (`endRequest`).
     request_counts: []u32,
     request_routes: u32 = 0,
@@ -177,6 +179,7 @@ pub const LayerPolicy = struct {
             .held = undefined,
             .rate = undefined,
             .pinned = undefined,
+            .hard_pinned = undefined,
             .request_counts = undefined,
             .pin_scratch = undefined,
             .free_seed = undefined,
@@ -223,6 +226,8 @@ pub const LayerPolicy = struct {
         errdefer a.free(p.rate);
         p.pinned = try std.DynamicBitSetUnmanaged.initEmpty(a, n);
         errdefer p.pinned.deinit(a);
+        p.hard_pinned = try std.DynamicBitSetUnmanaged.initEmpty(a, n);
+        errdefer p.hard_pinned.deinit(a);
         p.request_counts = try a.alloc(u32, n);
         errdefer a.free(p.request_counts);
         p.free_seed = try std.DynamicBitSetUnmanaged.initEmpty(a, n);
@@ -267,6 +272,7 @@ pub const LayerPolicy = struct {
         p.held.deinit(a);
         a.free(p.rate);
         p.pinned.deinit(a);
+        p.hard_pinned.deinit(a);
         a.free(p.request_counts);
         a.free(p.pin_scratch);
         p.free_seed.deinit(a);
@@ -323,6 +329,7 @@ pub const LayerPolicy = struct {
     /// None while unseeded.
     pub fn refreshPins(p: *LayerPolicy) void {
         p.pinned.unsetAll();
+        p.pinned.setUnion(p.hard_pinned);
         const k = @min(p.pin_limit, p.capacity);
         if (!p.seeded or k == 0) return;
         var n: usize = 0;
@@ -341,6 +348,23 @@ pub const LayerPolicy = struct {
 
     pub fn isPinned(p: *const LayerPolicy, e: u16) bool {
         return p.pinned.isSet(e);
+    }
+
+    /// Hard-pin the hottest `max_pins` seeded residents starting from slot 0 (which `seedResidents` filled
+    /// hottest-first), capped to leave at least `min_dynamic_headroom` unpinned slots in this layer.
+    /// Hard-pinned experts survive `refreshPins`, `markSeedFree`, prefill/read-ahead eviction, and decode cuts.
+    pub fn pinSeededPrefix(p: *LayerPolicy, max_pins: u32, min_dynamic_headroom: u32) u32 {
+        const budget = p.capacity -| min_dynamic_headroom;
+        const limit = @min(max_pins, budget);
+        var n: u32 = 0;
+        for (p.slot_to_expert[0..limit]) |e| {
+            if (e == no_expert) continue;
+            p.hard_pinned.set(e);
+            p.pinned.set(e);
+            p.free_seed.unset(e);
+            n += 1;
+        }
+        return n;
     }
 
     /// One decode route of the layer (its unique experts) into the request's counts: the rate takes them at the
@@ -526,7 +550,7 @@ pub const LayerPolicy = struct {
     /// after the usage seed filled the rows (`Stream.freeSeed`). Returns the rows marked.
     pub fn markSeedFree(p: *LayerPolicy) u32 {
         var n: u32 = 0;
-        for (p.slot_to_expert[0..p.capacity]) |e| if (e != no_expert) {
+        for (p.slot_to_expert[0..p.capacity]) |e| if (e != no_expert and !p.pinned.isSet(e)) {
             p.free_seed.set(e);
             n += 1;
         };
@@ -880,7 +904,7 @@ pub const LayerPolicy = struct {
         var n_cand: usize = 0;
         var n_evictable: usize = 0;
         for (p.slot_to_expert[0..cap]) |e| {
-            if (e == no_expert or p.in_route.isSet(e)) continue;
+            if (e == no_expert or p.in_route.isSet(e) or p.hard_pinned.isSet(e)) continue;
             p.candidates[n_cand] = e;
             n_cand += 1;
             n_evictable += 1;

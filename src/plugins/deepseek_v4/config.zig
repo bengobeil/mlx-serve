@@ -398,6 +398,13 @@ fn refuseFree(cfg: *Config, e: ParseError) abi.Verdict {
     };
 }
 
+/// Fork (local-ai-router): a streamed EXL3 bank batches its slots' plain decode when both switches are on
+/// (`MLX_SERVE_DSV41_STREAM_BATCH`, and `MLX_SERVE_DSV41_STREAM_AUX` for the per-slot states' snapshots).
+pub fn streamBatchWanted(c: *const Config) bool {
+    const env = @import("../../env.zig");
+    return c.dsv41_exl3_bank and env.on(.MLX_SERVE_DSV41_STREAM_BATCH) and env.on(.MLX_SERVE_DSV41_STREAM_AUX);
+}
+
 /// The host's facts for a parsed config: module-owned serial decode, no prefix cache, the family's chat facts.
 fn facts(c: *const Config) abi.Parsed {
     const v41 = c.isV41();
@@ -415,8 +422,8 @@ fn facts(c: *const Config) abi.Parsed {
             // A V4.1 MLX pack streams its experts on `stream_experts` (`deepseek_v41/plugin.zig` `openPackBank`).
             .experts_stream = v41 and c.num_experts > 0,
             // V4.1 keeps a state per slot, and plain decode tokens of several run as one batch.
-            .slot_state = v41 and !c.dsv41_streamed,
-            .batches_decode = v41 and !c.dsv41_streamed,
+            .slot_state = v41 and (!c.dsv41_streamed or streamBatchWanted(c)),
+            .batches_decode = v41 and (!c.dsv41_streamed or streamBatchWanted(c)),
         },
         .chat = .{
             .thinking_default = if (v41) .on else .off,

@@ -354,6 +354,9 @@ pub const Table = struct {
             }
             return error.EngramManifest;
         } else |_| {}
+        // Sidecar IQ4_NL Engram GGUF beside a safetensors/EXL3 pack (lets an EXL3 pack APFS-clone
+        // an existing DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf instead of storing 203 GB of FP8 engram/ bins).
+        if (try openSidecarGgufTable(a, dir_path, layer, rows, head_dim)) |t| return t;
         if (try openRawTable(a, dir, dir_path, layer, rows, head_dim)) |t| return t;
         // An MLX pack: the three tensors in one shard named by the index.
         const index_raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return error.EngramTableMissing;
@@ -414,6 +417,23 @@ pub const Table = struct {
         var set = try gguf_root.gguf.File.open(a, shard);
         defer set.deinit();
         return try ggufTable(a, &set, index, layer, rows, head_dim);
+    }
+
+    /// Opens a standalone IQ4_NL Engram GGUF (`DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`) placed inside a
+    /// safetensors/EXL3 pack directory, returning null if the file is absent.
+    fn openSidecarGgufTable(a: std.mem.Allocator, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32) !?Table {
+        const name = "engram/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf";
+        const path = try std.fs.path.join(a, &.{ dir_path, name });
+        var f = gguf_root.gguf.File.open(a, path) catch return null;
+        defer f.deinit();
+        var nb: [64]u8 = undefined;
+        const leaf = try std.fmt.bufPrint(&nb, "blk.{d}." ++ ds41_gguf.engram_leaf, .{layer});
+        const loc = f.locate(leaf) orelse return error.EngramTableMissing;
+        const t = loc.tensor;
+        if (t.ty != .iq4_nl or t.n_dims != 2 or t.dims[0] != head_dim or t.dims[1] != rows) return error.EngramTableGeometry;
+        const row = t.data.len / rows;
+        const fd = try openAt(a, dir_path, name);
+        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .gguf, .bits = 4, .group_size = 32, .w_off = loc.offset, .w_stride = row, .wlen = row, .s_off = 0, .s_stride = 0, .slen = 0 };
     }
 
     /// Engram table `index` (layer `layer`) of the GGUF `set`, read in place. IQ4_NL rows with the block scales inside
@@ -599,7 +619,7 @@ pub const Table = struct {
                     }
                     if (row >= tb.rows or
                         !edir.readRow(tb.fd, r.w[i * tb.wlen ..][0..tb.wlen], tb.w_off + row * tb.w_stride) or
-                        !sb.read(tb.fd, r.s[i * tb.slen ..][0..tb.slen], tb.s_off + row * tb.s_stride) or
+                        (tb.slen > 0 and !sb.read(tb.fd, r.s[i * tb.slen ..][0..tb.slen], tb.s_off + row * tb.s_stride)) or
                         (tb.mode == .affine and !bb.read(tb.fd, r.b[i * tb.slen ..][0..tb.slen], tb.b_off + row * tb.s_stride)))
                     {
                         r.bad.store(true, .release);
@@ -654,7 +674,7 @@ pub const Table = struct {
     fn readHeld(self: *const Table, job: *Job) !void {
         const n = job.ids.len;
         const bl: usize = if (self.mode == .affine) self.slen else 0;
-        const parts: usize = if (self.records()) 1 else if (self.mode == .affine) 3 else 2;
+        const parts: usize = if (self.records() or self.slen == 0) 1 else if (self.mode == .affine) 3 else 2;
         var held: [GCD_ROWS]bool = undefined;
         var pos: [GCD_ROWS]u32 = undefined;
         var np: usize = 0;
@@ -795,7 +815,7 @@ pub const Table = struct {
                 }
                 if (r >= t.rows or
                     !edir.readRow(t.wfd(), self.w[i * t.wlen ..][0..t.wlen], t.w_off + r * t.w_stride) or
-                    !edir.readRow(t.fd, self.s[i * t.slen ..][0..t.slen], t.s_off + r * t.s_stride) or
+                    (t.slen > 0 and !edir.readRow(t.fd, self.s[i * t.slen ..][0..t.slen], t.s_off + r * t.s_stride)) or
                     (t.mode == .affine and !edir.readRow(t.fd, self.b[i * t.slen ..][0..t.slen], t.b_off + r * t.s_stride)))
                 {
                     self.bad.store(true, .release);

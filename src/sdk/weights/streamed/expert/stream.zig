@@ -3413,6 +3413,23 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             /// Free seed rows, right after `seedResidents`: every seeded row free
             /// (`LayerPolicy.markSeedFree`) until a route uses its expert, for the prompt's read-ahead to take. Returns
             /// the rows marked.
+            pub const PinSummary = struct { total: u64 = 0, min: u32 = 0, max: u32 = 0 };
+
+            /// Hard-pin the top `max_per_layer` seeded experts per layer (non-evictable floor), capped per layer
+            /// so prompt keeps `min_prompt_headroom` dynamic slots and decode keeps `max_route_ids` (48) dynamic slots.
+            pub fn pinSeed(self: *Stream, max_per_layer: u32, decode_rows: []const u32, min_prompt_headroom: u32) PinSummary {
+                if (max_per_layer == 0 or self.layers.len == 0) return .{};
+                var out: PinSummary = .{ .total = 0, .min = std.math.maxInt(u32), .max = 0 };
+                for (self.layers, decode_rows) |*ls, d_rows| {
+                    const decode_cap = d_rows -| expert_policy.max_route_ids;
+                    const n = ls.policy.pinSeededPrefix(@min(max_per_layer, decode_cap), min_prompt_headroom);
+                    out.total += n;
+                    out.min = @min(out.min, n);
+                    out.max = @max(out.max, n);
+                }
+                return out;
+            }
+
             pub fn freeSeed(self: *Stream) u64 {
                 var n: u64 = 0;
                 for (self.layers) |*ls| n += ls.policy.markSeedFree();

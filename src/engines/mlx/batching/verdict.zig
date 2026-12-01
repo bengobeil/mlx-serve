@@ -179,7 +179,9 @@ pub fn modelBatchable(cfg: *const model_mod.ModelConfig) bool {
 fn modelExclusiveDecode(model: *const model_registry_mod.LoadedModel) bool {
     const t = model.transformer orelse return false;
     if (t.config.plugin) |p| {
-        if (p.parsed.caps.streamed_weights) return true;
+        // Fork (local-ai-router): a streamed bank whose plugin declares both batches its slots (deepseek_v41 on an EXL3
+        // bank under MLX_SERVE_DSV41_STREAM_BATCH); its extra slots' bytes are reserved in the bank's own budget.
+        if (p.parsed.caps.streamed_weights and !(p.parsed.caps.slot_state and p.parsed.caps.batches_decode)) return true;
         if (p.parsed.caps.slot_state) return false;
     }
     return t.ownsModuleDecodeState();
